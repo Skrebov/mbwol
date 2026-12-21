@@ -2,37 +2,35 @@ package wol
 
 import (
 	"fmt"
-	"log/slog"
 	"net"
+	"time"
 )
 
-func SendMagicPacket(macAddress string, ipAddress string) error {
-	mac, err := net.ParseMAC(macAddress)
-	if err != nil {
-		slog.Error("error parsing mac address", "error", err.Error(), "macAddress", macAddress)
-		return fmt.Errorf("error parsing mac address : %s", err.Error())
-	}
+// SendMagicPacket sends the standard Ethernet wake sequence over UDP.
+func SendMagicPacket(macAddress, ipAddress string) error {
+	return send(macAddress, net.JoinHostPort(ipAddress, "9"))
+}
 
-	// header
-	packet := make([]byte, 102)
+func send(macAddress, address string) error {
+	mac, err := net.ParseMAC(macAddress)
+	if err != nil || len(mac) != 6 {
+		return fmt.Errorf("invalid Ethernet MAC %q", macAddress)
+	}
+	var packet [102]byte
 	for i := range 6 {
-		packet[i] = 0xFF
+		packet[i] = 0xff
 	}
-	// payload
-	for i := 1; i <= 16; i++ {
-		copy(packet[i*6:], mac)
+	for i := 6; i < len(packet); i += 6 {
+		copy(packet[i:], mac)
 	}
-	conn, err := net.Dial("udp", fmt.Sprintf("%s:9", ipAddress))
+	conn, err := net.DialTimeout("udp4", address, 2*time.Second)
 	if err != nil {
-		slog.Error("error connecting on ip address", "error", err.Error())
-		return fmt.Errorf("error connecting on ip address : %s", err.Error())
+		return err
 	}
 	defer conn.Close()
-	_, err = conn.Write(packet)
-
-	if err != nil {
-		slog.Error("error sending magic packet", "error", err.Error())
-		return fmt.Errorf("error sending magic packet : %s", err.Error())
+	if err := conn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return err
 	}
-	return nil
+	_, err = conn.Write(packet[:])
+	return err
 }

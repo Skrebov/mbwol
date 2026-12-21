@@ -1,219 +1,118 @@
-# mbwol: Multi-Boot Wake on LAN
+# mbwol
 
-Wake your multi-boot computer and choose which OS to boot remotely !
+Wake a dual-boot PC from Home Assistant and choose its next OS. This fork of
+[bducha/mbwol](https://github.com/bducha/mbwol) keeps boot commands on the PC.
+The server sends a Wake-on-LAN packet and serves a small TFTP marker for the
+selected OS. GRUB checks for that marker and selects a local menu entry.
+Waking a suspended PC resumes its existing OS and bypasses GRUB.
 
-`mbwol` allows you to power on a computer via Wake-on-LAN (WoL) and dynamically tell the **GRUB bootloader** which operating system to select, all through a simple HTTP request.
+## Migrating from upstream
 
------
+**Update both the server configuration and GRUB.** Remove the old TFTP
+`source` line before switching servers. Replace each `configs` object with an
+array of names, for example `["fedora", "windows"]`. The old `/config` endpoint
+is gone. The HTTP route uses POST. Compose builds this checkout locally and
+requires a bearer token. Existing upstream container images do not contain
+these changes.
 
-## Features
+## Server on the local network
 
-  * **Remote OS Selection:** Choose your boot entry (e.g., Windows or Linux) from another device on your network.
-  * **Wake-on-LAN Integration:** Powers on your machine and selects the OS in a single command.
-  * **Dynamic GRUB Configuration:** Uses a built-in TFTP server to serve a temporary GRUB configuration.
-  * **Flexible Setup:** Configurable timeouts and per-host settings via a simple JSON file.
-  * **Lightweight and Simple:** No complex dependencies, designed to run 24/7 on a low-power device like a Raspberry Pi.
+Use a Linux host on the desktop's broadcast network. Reserve the desktop's
+wired IP in DHCP and confirm that GRUB obtains this address. Also give the
+server a stable address. Allow the HTTP API only from trusted controllers.
+Restrict TFTP to the booting machine, including the UDP transfer ports.
+TFTP has no authentication. A marker can influence OS selection even though
+its contents are never executed. Use an isolated LAN or VLAN. Keep both
+services off the public internet. Use HTTPS through a trusted proxy if
+the HTTP path is not private.
 
------
+1. Copy `mbwol.example.json` to `mbwol.json`. Set the desktop IP, Ethernet
+   MAC and subnet broadcast address. The host map key is the ID.
+2. Set `MBWOL_API_TOKEN` to a long random secret in the shell or a private
+   Compose `.env` file. Keep the token out of Git.
+3. Run `docker compose up -d --build` on Linux. The container uses host
+   networking. It needs TCP 8000 and UDP 69 available.
+4. Check `curl -fsS http://127.0.0.1:8000/healthz`. HTTP 200 confirms the
+   HTTP handler responds. It does not test the network path to the PC.
 
-## How It Works
+For a native build run `go build -o mbwol .` with Go 1.24 or newer. Give
+the service permission to bind UDP 69. The binary reads `MBWOL_CONFIG_FILE`
+(default `mbwol.json`), `MBWOL_HTTP_PORT` (8000), `MBWOL_VERBOSE` (false)
+and `MBWOL_API_TOKEN`. An empty token disables authentication in native
+mode. Restart after editing the configuration.
 
-The process is a sequence of simple network events, orchestrated by `mbwol`.
+## Local GRUB configuration
 
-1.  **HTTP Request:** You send a request to the `mbwol` server, e.g., `GET /boot/desktop/windows`.
-2.  **Wake-on-LAN:** The server immediately sends a "magic packet" to the target computer's MAC address, waking it up. It also temporarily stores your choice ("windows").
-3.  **GRUB Boot:** The target computer powers on and boots into the GRUB bootloader.
-4.  **TFTP Request:** As part of its startup script, GRUB sends a TFTP request to the `mbwol` server to fetch a configuration file.
-5.  **Dynamic Response:** The `mbwol` server identifies the computer by its IP address and sends back the GRUB commands corresponding to your stored choice (e.g., `set default=1`).
-6.  **OS Launch:** GRUB executes these commands, changing the default boot entry, and proceeds to boot into the selected OS.
+First verify that Fedora boots unattended by default and that WoL works
+after shutdown from each OS. Enable the UEFI network stack if needed.
+At the GRUB console test `net_ls_cards` and `net_bootp` with the networking
+modules below. Availability depends on firmware and the signed GRUB build.
 
------
+Use a local GRUB snippet that runs **after** the normal default is set
+and before the menu is displayed. For example, on a machine that already
+defaults to Fedora, check only the Windows override. Replace the server IP
+and placeholder with the actual stable Windows menu ID from your GRUB
+configuration. Avoid numeric indices that move after kernel updates.
 
-## Prerequisites
-
-  * **Target Computer:** A multi-boot computer with **GRUB 2** as the bootloader. The motherboard and network card must support **Wake-on-LAN (WoL)**.
-  * **Server:** A separate, ideally always-on, machine on the same local network to run the `mbwol` service (e.g., a home server, Raspberry Pi, etc.).
-
------
-
-## Running the service
-
-### Docker
-
-```bash
-docker run -v ${PWD}/mbwol.json:/app/mbwol.json --net host ghcr.io/bducha/mbwol
+```grub
+insmod net
+insmod efinet
+insmod tftp
+insmod cat
+if net_bootp; then
+    if cat (tftp,192.168.1.20)/boot/windows; then
+        set default='YOUR-WINDOWS-MENU-ID'
+    fi
+fi
 ```
 
-When running with docker, make sure to use the network mode `host`, otherwise Wake on Lan won't work.
+With this snippet a Fedora request overwrites a pending Windows choice and
+leaves the local default in place. A missing marker can print a TFTP error.
+Network failures can delay the menu while GRUB waits. Test a normal boot,
+a Windows request and an unavailable server at the physical console before
+relying on remote operation. Keep a working local boot path.
 
-### Docker compose
+## Requests
 
-See [docker-compose.yml](docker-compose.yml)
-
-### Building from source
-
-Requires at least Go 1.24
-
-```bash
-git pull https://github.com/bducha/mbwol.git
-cd mbwol
-go build .
-sudo ./mbwol
+```sh
+curl -fsS -X POST -H "Authorization: Bearer $MBWOL_API_TOKEN" \
+  http://192.168.1.20:8000/boot/desktop/windows
 ```
 
-Running mbwol requires root privileges to listen on port 69 (TFTP server port)
+Replace `windows` with `fedora` to request the default. HTTP 200 means the
+packet was sent locally. It cannot confirm delivery or a successful boot.
+Unknown hosts and OS names return 404 without sending a packet.
+A failed send returns 500 and restores the previous choice.
 
-## Setup and Configuration
+- Host and choice names allow letters, digits, underscores and hyphens.
+- `broadcastIp` defaults to `255.255.255.255`.
+- `timeout` counts seconds from selection. Zero or omitted disables expiry.
+  Reads never extend it. Use a finite value longer than firmware startup and DHCP.
+- `resetAfterGet: true` clears the matching choice after a successful
+  transfer. Failed transfers can retry. A later selection supersedes the
+  previous one. Restarting the process clears all choices.
 
-The setup involves two main parts: configuring the `mbwol` server and configuring the GRUB bootloader on your target computer.
+For Home Assistant, define a secret named `mbwol_authorization` containing
+the full value `Bearer YOUR_TOKEN`. Add these actions to `configuration.yaml`,
+merging with any existing `rest_command` section.
 
-### Part 1: `mbwol` Server Configuration
-
-The application is configured using a single JSON file and can be customized with environment variables.
-
-By default, the app looks for `mbwol.json` in the same directory as the executable. You can specify a different path using the **`MBWOL_CONFIG_FILE`** environment variable.
-
-The web server listens on port **`8000`** by default. You can change this by setting the **`MBWOL_HTTP_PORT`** environment variable.
-
-#### Configuration Options
-
-| Key | Type | Description |
-| :--- | :--- | :--- |
-| `hosts` | Object | A map of all your target computers. The key is a unique ID for each host (e.g., "desktop"). |
-| ↳ `ip` | String | The static IP address of the target computer. This is used to identify the host during a TFTP request. |
-| ↳ `macAddress` | String | The MAC address of the target computer's network card, used for sending the WoL magic packet. |
-| ↳ `broadcastIp` | String | (Optional) The broadcast address for the magic packet. Defaults to `255.255.255.255`. |
-| ↳ `configs` | Object | A map of boot configurations. The key is the name you'll use in the URL (e.g., "windows"), and the value is the GRUB command(s) to be served. |
-| ↳ `timeout` | Integer | Time in seconds after an HTTP request to keep a boot choice active. After this time, the choice is cleared. Set to `0` to disable the timeout. |
-| ↳ `resetAfterGet` | Boolean | If `true`, the boot choice is cleared immediately after the target computer successfully requests it via TFTP. |
-
-#### Example `mbwol.json`
-
-```json
-{
-  "hosts": {
-    "desktop": {
-      "ip": "10.0.1.2",
-      "macAddress": "00:1B:2C:3D:4E:5F",
-      "broadcastIp": "255.255.255.255",
-      "configs": {
-        "arch": "set default=0\n",
-        "windows": "set default=1\n"
-      },
-      "timeout": 120,
-      "resetAfterGet": true
-    }
-  }
-}
+```yaml
+rest_command:
+  boot_windows:
+    url: "http://192.168.1.20:8000/boot/desktop/windows"
+    method: POST
+    headers:
+      Authorization: !secret mbwol_authorization
+  boot_fedora:
+    url: "http://192.168.1.20:8000/boot/desktop/fedora"
+    method: POST
+    headers:
+      Authorization: !secret mbwol_authorization
 ```
 
-**Note:** The `\n` in the config values is important to ensure GRUB treats it as a valid line.
+## Verification
 
-### Part 2: Target Computer Configuration (GRUB Client)
-
-You need to configure your target computer to support WoL and to fetch its configuration from the `mbwol` server on boot.
-
-#### Step 1: Enable Wake-on-LAN
-
-This is done in two places:
-
-1.  **BIOS/UEFI:** Look for a setting named "Wake on LAN", "Power On By PCI-E", or similar and enable it.
-2.  **Operating Systems:** Each of your installed OSes may need to be configured to not fully power off the network card on shutdown. This process varies widely, so search online for "enable Wake on LAN" for your specific OS.
-
-#### Step 2: Configure GRUB for Networking
-
-Your GRUB bootloader needs network access.
-
-1.  **Enable PXE/Network Boot:** In your BIOS/UEFI, ensure that the network stack is enabled. This may be part of an option like "Enable PXE booting".
-2.  **Test Networking in GRUB:** Boot your PC and at the GRUB menu, press `c` to enter the command line.
-    ```bash
-    # Load network modules (efinet is for UEFI systems)
-    insmod net
-    insmod efinet
-
-    # Check for your network card
-    net_ls_cards
-    # This should list your card, e.g., 'net0'
-
-    # Get an IP address via DHCP
-    net_bootp
-    # Alternatively, set a static IP if DHCP fails:
-    # net_add_addr net0 192.168.1.15
-
-    # Test the TFTP connection to the mbwol server
-    # Replace the IP with your mbwol server's IP
-    cat (tftp,10.0.1.1)/config
-    ```
-    If `cat` returns nothing (and no errors), it's working\! `mbwol` serves an empty config by default. If you get an error, check your network settings and firewall rules.
-
-#### Step 3: Make it Permanent
-
-Now, add these commands to your main GRUB configuration so they run on every boot.
-
-1.  Edit the custom configuration file, usually located at `/etc/grub.d/40_custom` (you'll need root permissions).
-
-2.  Add the following lines. **Crucially, use `source` instead of `cat`** so GRUB executes the commands.
-
-    ```bash
-    # Add this to /etc/grub.d/40_custom
-
-    insmod net
-    insmod efinet
-    insmod tftp
-    net_bootp
-    source (tftp,10.0.1.1)/config
-    ```
-
-    *(Remember to replace `10.0.1.1` with your `mbwol` server's IP address).*
-
-3.  Update your GRUB configuration to apply the changes. The command depends on your Linux distribution:
-
-      * **Debian/Ubuntu:** `sudo update-grub`
-      * **Arch Linux/Fedora:** `sudo grub-mkconfig -o /boot/grub/grub.cfg`
-
-Your computer is now ready\!
-
------
-
-## Usage Example
-
-Let's use the example configuration from above. Your `mbwol` server is at `10.0.1.1`, and your desktop's GRUB menu has "Arch Linux" as the first option (index 0) and "Windows" as the second (index 1).
-
-**Goal:** Wake the computer and boot into Windows.
-
-**Action:** Make an HTTP POST request from any device on your network (e.g., your phone, laptop, or a script).
-
-```bash
-curl -X POST http://10.0.1.1:8000/boot/desktop/windows
-```
-
-*(Assuming `mbwol` is running on the default port `8000`).*
-
-**Result:**
-
-1.  Your desktop powers on.
-2.  GRUB starts, runs the script from `40_custom`, and requests its config from `mbwol`.
-3.  `mbwol` sends back `set default=1`.
-4.  GRUB sets the default boot option to the second entry and automatically boots into Windows. 🎉
-
------
-
-## 💡 Troubleshooting
-
-  * **PC doesn't wake up:**
-      * Double-check that the MAC address in `mbwol.json` is correct.
-      * Confirm WoL is enabled in both the BIOS and your operating systems. Some OSes disable it on shutdown by default.
-      * Ensure the `mbwol` server is on the same subnet as the target PC. If not, you may need to configure your router to forward WoL packets.
-  * **GRUB shows a TFTP error:**
-      * Verify that the target PC can ping the `mbwol` server.
-      * Check for firewalls on the server machine that might be blocking TFTP traffic (usually on UDP port 69).
-      * Ensure the `ip` in `mbwol.json` matches the IP your computer gets in GRUB.
-
------
-
-## Contributing
-
-Every contributions are welcome !
-
-You can submit issues to suggest new features, or report bugs. 
-If there is an issue that you want to work on, make sure to add a comment to inform everyone. You can then fork the repository and make a pull request when you're done.
+Run `go test -race ./...` and `go vet ./...`. The tests use loopback
+sockets for the magic packet and TFTP transfer. Run `./test.sh` with Docker
+on Linux to exercise the HTTP request, magic packet and a standalone GRUB
+image under QEMU/OVMF. This does not test your motherboard or Fedora's signed GRUB.

@@ -1,3 +1,5 @@
 .git
 Dockerfile
-mbwol.*
+mbwol
+mbwol.json
+.env*

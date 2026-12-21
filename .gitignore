@@ -1,3 +1,5 @@
 mbwol
 mbwol.exe
 mbwol.json
+.env
+.env.*

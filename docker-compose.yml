@@ -1,8 +1,14 @@
 services:
   mbwol:
-    image: ghcr.io/bducha/mbwol
-    container_name: mbwol
+    build: .
     restart: unless-stopped
     network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      MBWOL_API_TOKEN: ${MBWOL_API_TOKEN:?Set MBWOL_API_TOKEN before starting Compose}
     volumes:
-      - ./mbwol.json:/app/mbwol.json
+      - ./mbwol.json:/app/mbwol.json:ro

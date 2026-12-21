@@ -1,15 +1,11 @@
 {
   "hosts": {
     "desktop": {
-      "id": "desktop",
       "ip": "192.168.1.10",
-      "broadcastIp": "255.255.255.255",
-      "macAddress": "",
-      "configs": {
-        "arch": "set timeout=1\n",
-        "windows": "set default=1\nset timeout=1\n"
-      },
-      "timeout": 60,
+      "broadcastIp": "192.168.1.255",
+      "macAddress": "52:54:00:12:34:56",
+      "configs": ["fedora", "windows"],
+      "timeout": 120,
       "resetAfterGet": true
     }
   }

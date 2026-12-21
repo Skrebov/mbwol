@@ -9,6 +9,6 @@ COPY --from=build /app/mbwol /app/mbwol
 ENV MBWOL_CONFIG_FILE=/app/mbwol.json
 
 EXPOSE 8000
-EXPOSE 69
+EXPOSE 69/udp
 
 ENTRYPOINT ["/app/mbwol"]

@@ -127,24 +127,22 @@ cat << EOF > "$TMP_DIR/mbwol.json"
       "ip": "$SERVER_IP",
       "macAddress": "$MAC_ADDR",
       "broadcastIp": "255.255.255.255",
-      "configs": {
-        "$CONFIG_NAME": "set default=$BOOT_ENTRY\n"
-      },
+      "configs": ["$CONFIG_NAME"],
       "timeout": 60,
-      "resetAfterGet": false
+      "resetAfterGet": true
     }
   }
 }
 EOF
 
 # Prepare GRUB configuration
-sed -e "s/<server-ip>/$SERVER_IP/g" "$SCRIPT_DIR/grub.cfg" > "$TMP_DIR/grub.cfg"
+sed -e "s/<server-ip>/$SERVER_IP/g" -e "s/<config-name>/$CONFIG_NAME/g" -e "s/<boot-entry>/$BOOT_ENTRY/g" "$SCRIPT_DIR/grub.cfg" > "$TMP_DIR/grub.cfg"
 
 # Generate standalone GRUB EFI binary
 grub-mkstandalone \
     -O x86_64-efi \
     -o "$TMP_DIR/bootx64.efi" \
-    --modules="net efinet tftp" \
+    --modules="net efinet tftp cat serial" \
     "/boot/grub/grub.cfg=$TMP_DIR/grub.cfg"
 
 # Create FAT EFI system partition image
@@ -164,7 +162,7 @@ MBWOL_PID=$!
 # Wait for mbwol HTTP API
 API_READY=false
 for _ in $(seq 1 50); do
-    if curl -s -o /dev/null "http://127.0.0.1:$HTTP_PORT/" 2>/dev/null; then
+    if curl -fs -o /dev/null "http://127.0.0.1:$HTTP_PORT/healthz" 2>/dev/null; then
         API_READY=true
         break
     fi
@@ -242,7 +240,7 @@ echo "Wake-on-LAN magic packet captured and verified"
 # Start QEMU headlessly
 echo "Starting QEMU..."
 qemu-system-x86_64 \
-    -nographic \
+    -display none -serial stdio \
     -bios "$OVMF_PATH" \
     -drive file="$TMP_DIR/esp.img",format=raw,if=ide \
     -netdev user,id=net0 \
