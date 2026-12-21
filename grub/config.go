@@ -12,11 +12,9 @@ import (
 	"os"
 	"regexp"
 	"slices"
-	"sync"
 	"time"
 )
 
-var ErrNotFound = errors.New("unknown host or boot choice")
 var name = regexp.MustCompile("^[a-zA-Z0-9_-]+$")
 
 type hostConfig struct {
@@ -27,23 +25,6 @@ type hostConfig struct {
 	Configs   []string `json:"configs"`
 	Timeout   uint32   `json:"timeout"`
 	Reset     bool     `json:"resetAfterGet"`
-}
-
-type selection struct {
-	choice  string
-	expires time.Time
-}
-
-type host struct {
-	config  hostConfig
-	mu      sync.Mutex
-	current *selection
-}
-
-type Store struct {
-	byID map[string]*host
-	byIP map[string]*host
-	now  func() time.Time
 }
 
 func Load(path string) (*Store, error) {
@@ -96,53 +77,4 @@ func parse(data []byte) (*Store, error) {
 		s.byID[id], s.byIP[c.IP] = h, h
 	}
 	return s, nil
-}
-
-// Boot serializes wake requests per host. A failed send preserves the previous choice.
-func (s *Store) Boot(id, choice string, wake func(string, string) error) error {
-	h := s.byID[id]
-	if h == nil || !slices.Contains(h.config.Configs, choice) {
-		return ErrNotFound
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	prev := h.current
-	h.current = &selection{choice: choice}
-	if h.config.Timeout != 0 {
-		h.current.expires = s.now().Add(time.Duration(h.config.Timeout) * time.Second)
-	}
-	if err := wake(h.config.MAC, h.config.Broadcast); err != nil {
-		h.current = prev
-		return err
-	}
-	return nil
-}
-
-// Marker returns a completion callback for a matching request. Network I/O runs
-// outside the lock. A late ACK must never clear a newer selection, even for the same OS.
-func (s *Store) Marker(ip, choice string) (complete func(), ok bool) {
-	h := s.byIP[ip]
-	if h == nil {
-		return nil, false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	sel := h.current
-	if sel == nil {
-		return nil, false
-	}
-	if !sel.expires.IsZero() && !s.now().Before(sel.expires) {
-		h.current = nil
-		return nil, false
-	}
-	if sel.choice != choice {
-		return nil, false
-	}
-	return func() {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if h.config.Reset && h.current == sel {
-			h.current = nil
-		}
-	}, true
 }

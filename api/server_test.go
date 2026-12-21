@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/bducha/mbwol/grub"
@@ -25,6 +26,8 @@ func TestRequests(t *testing.T) {
 		status              int
 	}{
 		{"GET", "/healthz", "", 200},
+		{"GET", "/boot/desktop", "", 401},
+		{"GET", "/boot/missing", "Bearer key", 404},
 		{"GET", "/boot/desktop/windows", "Bearer key", 405},
 		{"POST", "/boot/desktop/windows", "", 401},
 		{"POST", "/boot/desktop/windows", "Bearer invalid", 401},
@@ -45,5 +48,43 @@ func TestRequests(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatal(calls)
+	}
+}
+
+func TestPending(t *testing.T) {
+	store, err := grub.Load("../mbwol.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Handler(store, "key", func(string, string) error { return nil })
+	get := func() string {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/boot/desktop", nil)
+		r.Header.Set("Authorization", "Bearer key")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	empty := "{\"pending\":null}\n"
+	if get() != empty {
+		t.Fatal("unexpected initial choice")
+	}
+	if err := store.Boot("desktop", "windows", func(string, string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	first := get()
+	if !strings.Contains(first, `"choice":"windows"`) || !strings.Contains(first, `"expiresAt":"`) || get() != first {
+		t.Fatal(first)
+	}
+	ack, ok := store.Marker("192.168.1.10", "windows")
+	if !ok {
+		t.Fatal("status read consumed choice")
+	}
+	ack()
+	if get() != empty {
+		t.Fatal("unexpected choice after ACK")
 	}
 }

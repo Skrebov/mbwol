@@ -4,6 +4,7 @@ package tftp
 import (
 	"errors"
 	"io"
+	"log/slog"
 	"strings"
 
 	"github.com/bducha/mbwol/grub"
@@ -18,8 +19,10 @@ func New(store *grub.Store) *tftp.Server {
 		if !valid {
 			return errors.New("file not found")
 		}
-		complete, ok := store.Marker(transfer.RemoteAddr().IP.String(), choice)
+		ip := transfer.RemoteAddr().IP.String()
+		complete, ok := store.Marker(ip, choice)
 		if !ok {
+			slog.Debug("no matching marker", "ip", ip)
 			return errors.New("file not found")
 		}
 		const marker = "1\n"
@@ -28,6 +31,7 @@ func New(store *grub.Store) *tftp.Server {
 			return err
 		}
 		complete()
+		slog.Info("boot marker acknowledged", "ip", ip, "choice", choice)
 		return nil
 	}, nil)
 }
