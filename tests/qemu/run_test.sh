@@ -7,12 +7,12 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # Configuration
 SERVER_IP="${SERVER_IP:-}"
 HTTP_PORT="${HTTP_PORT:-8000}"
-WOL_PORT="${WOL_PORT:-9}"
+WOL_PORT=9
 MAC_ADDR="${MAC_ADDR:-52:54:00:12:34:56}"
 HOST_ID="${HOST_ID:-node1}"
 CONFIG_NAME="${CONFIG_NAME:-target-os}"
 BOOT_ENTRY="${BOOT_ENTRY:-1}"
-TIMEOUT="${TIMEOUT:-30}"
+TIMEOUT="${TIMEOUT:-90}"
 OVMF_PATH="${OVMF_PATH:-}"
 MBWOL_BIN="${MBWOL_BIN:-}"
 
@@ -33,7 +33,7 @@ while [ $# -gt 0 ]; do
         --help|-h)
             echo "Usage: $0 [options]"
             echo "Options:"
-            echo "  --timeout <sec>      Test timeout in seconds (default: 30)"
+            echo "  --timeout <sec>      Timeout per boot in seconds (default: 90)"
             echo "  --boot-entry <entry> Expected boot entry number (default: 1)"
             echo "  --server-ip <ip>     Server IP address (default: auto-detected)"
             exit 0
@@ -44,6 +44,12 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+# Neither arm of the test should be able to pass as the other.
+if [[ ! "$BOOT_ENTRY" =~ ^[1-9][0-9]*$ || ! "$TIMEOUT" =~ ^[1-9][0-9]*$ || ! "$CONFIG_NAME" =~ ^[a-zA-Z0-9_-]+$ || "$CONFIG_NAME" == "local-default" ]]; then
+    echo "Expected positive boot entry and timeout, and a distinct OS name" >&2
+    exit 1
+fi
 
 # Locate mbwol binary
 if [ -n "$MBWOL_BIN" ] && [ -x "$MBWOL_BIN" ]; then
@@ -126,9 +132,9 @@ cat << EOF > "$TMP_DIR/mbwol.json"
       "id": "$HOST_ID",
       "ip": "$SERVER_IP",
       "macAddress": "$MAC_ADDR",
-      "broadcastIp": "255.255.255.255",
-      "configs": ["$CONFIG_NAME"],
-      "timeout": 60,
+      "broadcastIp": "127.0.0.1",
+      "configs": ["$CONFIG_NAME", "local-default"],
+      "timeout": $TIMEOUT,
       "resetAfterGet": true
     }
   }
@@ -155,7 +161,7 @@ mcopy -i "$TMP_DIR/esp.img" "$TMP_DIR/bootx64.efi" ::EFI/BOOT/BOOTX64.EFI
 # Start mbwol server
 MBWOL_CONFIG_FILE="$TMP_DIR/mbwol.json" \
 MBWOL_HTTP_PORT="$HTTP_PORT" \
-MBWOL_VERBOSE=true \
+MBWOL_API_TOKEN=qemu-test MBWOL_VERBOSE=true \
 "$MBWOL_BIN" > "$TMP_DIR/mbwol.log" 2>&1 &
 MBWOL_PID=$!
 
@@ -192,7 +198,7 @@ expected_magic = b"\xff" * 6 + mac * 16
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-sock.bind(("0.0.0.0", port))
+sock.bind(("127.0.0.1", port))
 sock.settimeout(timeout)
 
 with open(ready_file, "w") as f:
@@ -220,64 +226,55 @@ for _ in $(seq 1 50); do
     sleep 0.1
 done
 
-# Trigger boot request via HTTP
-echo "Sending boot request: POST /boot/$HOST_ID/$CONFIG_NAME"
-HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:$HTTP_PORT/boot/$HOST_ID/$CONFIG_NAME")
-if [ "$HTTP_STATUS" != "200" ]; then
-    echo "Error: boot request returned HTTP $HTTP_STATUS" >&2
-    cat "$TMP_DIR/mbwol.log" >&2
-    exit 1
-fi
+request_boot() {
+    curl -fsS -X POST -H 'Authorization: Bearer qemu-test' \
+        "http://127.0.0.1:$HTTP_PORT/boot/$HOST_ID/$1" || {
+        cat "$TMP_DIR/mbwol.log" >&2
+        exit 1
+    }
+}
 
-# Verify Wake-on-LAN packet capture
+request_boot "$CONFIG_NAME"
 if ! wait "$WOL_PID"; then
-    echo "Error: WoL packet verification failed." >&2
     cat "$TMP_DIR/wol.log" >&2
     exit 1
 fi
+WOL_PID=""
 echo "Wake-on-LAN magic packet captured and verified"
 
-# Start QEMU headlessly
-echo "Starting QEMU..."
-qemu-system-x86_64 \
-    -display none -serial stdio \
-    -bios "$OVMF_PATH" \
-    -drive file="$TMP_DIR/esp.img",format=raw,if=ide \
-    -netdev user,id=net0 \
-    -device virtio-net-pci,netdev=net0 > "$TMP_DIR/serial.log" 2>&1 &
-QEMU_PID=$!
-
-EXPECTED_MARKER="BOOT_ENTRY=$BOOT_ENTRY"
-START_TIME=$(date +%s)
-SUCCESS=false
-
-echo "Waiting for '$EXPECTED_MARKER' in serial output (timeout: ${TIMEOUT}s)..."
-while true; do
-    if grep -Fq "$EXPECTED_MARKER" "$TMP_DIR/serial.log" 2>/dev/null; then
-        SUCCESS=true
-        break
+check_boot() {
+    local scenario="$1" expected="$2" log="$TMP_DIR/$1.log" start=$SECONDS
+    echo "Checking $scenario (expected entry $expected)"
+    qemu-system-x86_64 \
+        -display none -serial stdio -monitor none -no-reboot \
+        -bios "$OVMF_PATH" \
+        -drive file="$TMP_DIR/esp.img",format=raw,if=ide,snapshot=on \
+        -netdev user,id=net0 \
+        -device virtio-net-pci,netdev=net0 > "$log" 2>&1 &
+    QEMU_PID=$!
+    while kill -0 "$QEMU_PID" 2>/dev/null && (( SECONDS - start < TIMEOUT )); do
+        if grep -Eq 'BOOT_ENTRY=[0-9]+[[:space:]]' "$log"; then break; fi
+        sleep 0.2
+    done
+    kill "$QEMU_PID" 2>/dev/null || true
+    wait "$QEMU_PID" 2>/dev/null || true
+    QEMU_PID=""
+    if ! grep -Eq "BOOT_ENTRY=$expected([^0-9]|$)" "$log"; then
+        cat "$log" "$TMP_DIR/mbwol.log" >&2
+        exit 1
     fi
+    echo "Passed $scenario in $((SECONDS-start)) seconds"
+}
 
-    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
-        # QEMU process terminated prematurely
-        break
-    fi
-
-    NOW=$(date +%s)
-    if [ $((NOW - START_TIME)) -ge "$TIMEOUT" ]; then
-        break
-    fi
-    sleep 0.5
-done
-
-if [ "$SUCCESS" = true ]; then
-    echo "Test passed: '$EXPECTED_MARKER' observed in serial console output."
-    exit 0
-else
-    echo "Test failed: marker '$EXPECTED_MARKER' not found." >&2
-    echo "--- QEMU Serial Output ---" >&2
-    cat "$TMP_DIR/serial.log" >&2
-    echo "--- mbwol Server Output ---" >&2
-    cat "$TMP_DIR/mbwol.log" >&2
-    exit 1
-fi
+check_boot override "$BOOT_ENTRY"
+# Prove the transfer consumed the selection, independent of the GRUB fallback.
+curl -fsS -H 'Authorization: Bearer qemu-test' "http://127.0.0.1:$HTTP_PORT/boot/$HOST_ID" |
+    python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["pending"] is not None)'
+check_boot after-reset 0
+request_boot "$CONFIG_NAME"
+request_boot local-default
+check_boot superseded 0
+kill "$MBWOL_PID"
+wait "$MBWOL_PID" || true
+MBWOL_PID=""
+check_boot offline 0

@@ -35,6 +35,7 @@ the HTTP path is not private.
 4. Check `curl -fsS http://127.0.0.1:8000/healthz`. HTTP 200 confirms the
    HTTP handler responds. It does not test the network path to the PC.
 
+For a Debian VM or LXC, see the [systemd installation guide](deploy/README.md).
 For a native build run `go build -o mbwol .` with Go 1.24 or newer. Give
 the service permission to bind UDP 69. The binary reads `MBWOL_CONFIG_FILE`
 (default `mbwol.json`), `MBWOL_HTTP_PORT` (8000), `MBWOL_VERBOSE` (false)
@@ -68,7 +69,10 @@ fi
 
 With this snippet a Fedora request overwrites a pending Windows choice and
 leaves the local default in place. A missing marker can print a TFTP error.
-Network failures can delay the menu while GRUB waits. Test a normal boot,
+In QEMU with Debian GRUB 2.06, entry selection took about 3 seconds
+with a responsive server and 35 seconds when all TFTP requests went
+unanswered. GRUB retries independently of the server's selection timeout.
+Actual firmware, DHCP and network conditions affect the delay. Test a normal boot,
 a Windows request and an unavailable server at the physical console before
 relying on remote operation. Keep a working local boot path.
 
@@ -91,6 +95,30 @@ A failed send returns 500 and restores the previous choice.
 - `resetAfterGet: true` clears the matching choice after a successful
   transfer. Failed transfers can retry. A later selection supersedes the
   previous one. Restarting the process clears all choices.
+
+### Inspect a pending selection
+
+`GET /boot/{id}` uses the same bearer token as POST. It sends no wake packet,
+consumes no marker and does not extend the expiry.
+
+```sh
+curl -fsS -H "Authorization: Bearer $MBWOL_API_TOKEN" \
+  http://192.168.1.20:8000/boot/desktop
+```
+
+An example response while waiting for GRUB is
+
+```json
+{"pending":{"choice":"windows","expiresAt":"2026-12-21T18:02:00Z"}}
+```
+
+An unbounded request has `"expiresAt":null`. The response is
+`{"pending":null}` when there is no pending choice. This endpoint cannot
+tell whether a machine is awake or which OS is running. With the Windows-only
+check above, a Fedora request stays pending until it expires or is superseded
+because GRUB never asks for a Fedora marker.
+
+### Home Assistant
 
 For Home Assistant, define a secret named `mbwol_authorization` containing
 the full value `Bearer YOUR_TOKEN`. Add these actions to `configuration.yaml`,
@@ -115,4 +143,7 @@ rest_command:
 Run `go test -race ./...` and `go vet ./...`. The tests use loopback
 sockets for the magic packet and TFTP transfer. Run `./test.sh` with Docker
 on Linux to exercise the HTTP request, magic packet and a standalone GRUB
-image under QEMU/OVMF. This does not test your motherboard or Fedora's signed GRUB.
+image under QEMU/OVMF. The test checks the override, the next boot after
+acknowledgement, a superseding default request and fallback with the server
+stopped. The test uses loopback for the magic packet. It does not test
+physical power-on, real OS startup or Fedora's signed GRUB.
